@@ -1,0 +1,567 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <title>阅读树 Reading Tree · 持久保存版</title>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/p5.js/1.9.4/p5.min.js"></script>
+  <style>
+    body {
+      margin: 0;
+      display: flex;
+      justify-content: center;
+      align-items: center;
+      min-height: 100vh;
+      background: #E8EEEC;
+      font-family: "PingFang SC", "Microsoft YaHei", sans-serif;
+      user-select: none;
+    }
+    canvas { border-radius: 12px; box-shadow: 0 10px 36px rgba(47,93,58,0.16); }
+  </style>
+</head>
+<body>
+<script>
+// ============ 颜色 ============
+const rgbBg     = [232, 238, 236];
+const rgbTrunk  = [47, 79, 34];
+const rgbForest = [47, 93, 58];
+const rgbGrass  = [95, 158, 83];
+const rgbLime   = [140, 198, 63];
+const rgbYellow = [217, 232, 107];
+const rgbGround = [214, 223, 223];
+const rgbWater  = [120, 180, 220];
+const rgbFert   = [180, 140, 90];
+
+// ============ 状态 ============
+let stage = 0; // 0未撒种 1已撒种(待浇水) 2已浇水(待施肥) 3生长/成树
+let plantedTime = 0;
+let savedGrowth = 0; // 保存已生长进度，避免刷新丢失
+let growth = 0;
+
+let waterDrops = [];
+let fertParticles = [];
+
+let treeRoot = null;
+let allBranches = [];
+let bookLeaves = [];
+let hoverLeaf = null;
+let inputActive = false;
+
+const btnWater = { x: 420, y: 55, w: 90, h: 38, label: '💧 浇水' };
+const btnFert  = { x: 520, y: 55, w: 90, h: 38, label: '🌿 施肥' };
+
+// ============ 初始化 ============
+function setup() {
+  const cnv = createCanvas(640, 720);
+  cnv.parent(document.body);
+  textFont('PingFang SC, Microsoft YaHei, sans-serif');
+  buildTree();
+  loadData();
+}
+
+function buildTree() {
+  randomSeed(2048);
+  allBranches = [];
+  const baseX = width / 2 - 40;
+  const baseY = height - 95;
+  treeRoot = makeNode(baseX, baseY, -HALF_PI, 95, 8, 0);
+  collectBranchData(treeRoot);
+}
+
+function makeNode(x, y, angle, len, thick, depth) {
+  const x2 = x + cos(angle) * len;
+  const y2 = y + sin(angle) * len;
+  const node = { x1: x, y1: y, x2, y2, angle, len, thick, depth, children: [] };
+
+  if (depth < 4 && len >= 24) {
+    for (let i = 0; i < 2; i++) {
+      let offset = depth === 0
+        ? (i === 0 ? -0.34 : 0.34)
+        : (i === 0 ? -0.46 : 0.46) + random(-0.1, 0.1);
+      let na = constrain(angle + offset, -PI * 0.92, -PI * 0.08);
+      const nl = len * random(0.68, 0.80);
+      const nt = max(thick * 0.64, 1.2);
+      node.children.push(makeNode(x2, y2, na, nl, nt, depth + 1));
+    }
+  }
+  return node;
+}
+
+function collectBranchData(node) {
+  allBranches.push(node);
+  for (const c of node.children) collectBranchData(c);
+}
+
+// 最近枝干点（点哪长哪）
+function nearestBranchPoint(mx, my) {
+  let best = null;
+  let bestD = Infinity;
+
+  for (const b of allBranches) {
+    const local = branchLocalProgress(b, growth);
+    if (local <= 0.05) continue;
+    const ex = lerp(b.x1, b.x2, local);
+    const ey = lerp(b.y1, b.y2, local);
+
+    const dx = ex - b.x1, dy = ey - b.y1;
+    const len2 = dx * dx + dy * dy;
+    let t = 0;
+    if (len2 > 0.0001) {
+      t = ((mx - b.x1) * dx + (my - b.y1) * dy) / len2;
+      t = constrain(t, 0, 1);
+    }
+    const px = b.x1 + dx * t;
+    const py = b.y1 + dy * t;
+    const d = dist(mx, my, px, py);
+
+    if (d < bestD) {
+      bestD = d;
+      let ang = atan2(my - py, mx - px);
+      if (d < 8) ang = b.angle + random(-0.4, 0.4);
+      best = { x: px, y: py, angle: ang, dist: d };
+    }
+  }
+  return best;
+}
+
+function branchLocalProgress(node, g) {
+  const maxDepth = 4;
+  const seg = 1.0 / (maxDepth + 1);
+  const start = node.depth * seg * 0.9;
+  const end = start + seg * 1.25;
+  return constrain((g - start) / (end - start), 0, 1);
+}
+
+// ============ 主循环 ============
+function draw() {
+  background(...rgbBg);
+  drawGround();
+  drawSeedAndSprout();
+
+  if (stage >= 3) {
+    // 基于种植时间计算生长进度；若已有 savedGrowth 取最大值防止倒退
+    const t = (millis() - plantedTime) * 0.001;
+    growth = max(savedGrowth, constrain(t / 30.0, 0, 1));
+    drawTree(treeRoot, growth);
+  }
+
+  // 悬停检测
+  hoverLeaf = null;
+  if (stage >= 3 && growth > 0.15) {
+    for (let i = bookLeaves.length - 1; i >= 0; i--) {
+      if (bookLeaves[i].hover(mouseX, mouseY)) {
+        hoverLeaf = bookLeaves[i];
+        break;
+      }
+    }
+    drawBookLeaves();
+  }
+
+  updateAndDrawDrops();
+  updateAndDrawFert();
+
+  if (hoverLeaf) hoverLeaf.showInfoPanel();
+
+  drawUI();
+}
+
+function drawTree(node, g) {
+  if (!node) return;
+
+  const local = branchLocalProgress(node, g);
+  if (local <= 0) return;
+
+  const ex = lerp(node.x1, node.x2, local);
+  const ey = lerp(node.y1, node.y2, local);
+
+  const col = lerpColor(color(...rgbTrunk), color(...rgbForest), node.depth * 0.12);
+  stroke(col);
+  strokeWeight(node.thick * (0.4 + 0.6 * local));
+  line(node.x1, node.y1, ex, ey);
+
+  if (local >= 0.85) {
+    for (const c of node.children) {
+      c.x1 = ex; c.y1 = ey;
+      c.x2 = ex + cos(c.angle) * c.len;
+      c.y2 = ey + sin(c.angle) * c.len;
+      drawTree(c, g);
+    }
+  }
+}
+
+// ============ 交互 ============
+function mousePressed() {
+  if (inputActive) return;
+
+  // 撒种
+  if (stage === 0 && mouseY > height - 130) {
+    stage = 1;
+    saveData();
+    return;
+  }
+
+  // 浇水
+  if (hitButton(btnWater)) {
+    if (stage === 1) { stage = 2; spawnWater(baseX(), height - 95); }
+    else if (stage >= 2) spawnWater(baseX(), height - 95);
+    saveData();
+    return;
+  }
+
+  // 施肥
+  if (hitButton(btnFert)) {
+    if (stage === 2) {
+      stage = 3;
+      plantedTime = millis();
+      savedGrowth = 0;
+      spawnFert(baseX(), height - 95);
+      saveData();
+    } else if (stage >= 3) {
+      spawnFert(baseX(), height - 95);
+    }
+    return;
+  }
+
+  if (stage < 3 || growth <= 0.15) return;
+
+  for (const l of bookLeaves) {
+    if (l.hover(mouseX, mouseY)) return;
+  }
+
+  const near = nearestBranchPoint(mouseX, mouseY);
+  if (!near || near.dist > 160) return;
+
+  sproutOneLeafAt(near);
+}
+
+function sproutOneLeafAt(target) {
+  inputActive = true;
+  const book = prompt('输入书名（这片树叶代表的书）：', '');
+  if (book === null || book.trim() === '') { inputActive = false; return; }
+  const review = prompt('输入读后感 / 文案：', '') || '';
+
+  const sizeMap = [9, 12.5, 16, 20];
+  const size = sizeMap[floor(random(4))] + random(-1, 1);
+  const colorType = floor(random(4));
+
+  const newLeaf = new Leaf(
+    target.x, target.y,
+    book.trim(), review.trim(), Date.now(),
+    target.angle, size, colorType
+  );
+  newLeaf.scale = 0;
+  bookLeaves.push(newLeaf);
+  saveData();
+  inputActive = false;
+}
+
+function baseX() { return width / 2 - 40; }
+function hitButton(b) {
+  return mouseX > b.x && mouseX < b.x + b.w && mouseY > b.y && mouseY < b.y + b.h;
+}
+
+// ============ 绘制 ============
+function drawGround() {
+  noStroke();
+  fill(...rgbGround);
+  rect(0, height - 100, width, 100);
+  fill(...rgbGrass);
+  rect(0, height - 65, width, 65);
+  stroke(...rgbTrunk);
+  strokeWeight(1.5);
+  line(width * 0.18, height - 95, width * 0.82, height - 95);
+  noStroke();
+}
+
+function drawSeedAndSprout() {
+  const x = baseX(), y = height - 95;
+  if (stage === 0) {
+    fill(...rgbForest);
+    textAlign(CENTER, CENTER);
+    textSize(18);
+    text('点击下方土壤撒下一颗种子', width / 2, 200);
+    textSize(13);
+    fill(...rgbGrass);
+    text('撒种 → 浇水 → 施肥 → 小苗慢慢长成大树', width / 2, 232);
+
+    fill(...rgbYellow);
+    ellipse(width / 2, height - 65, 38, 38);
+    fill(...rgbForest);
+    textSize(14);
+    text('点击撒种', width / 2, height - 100);
+  } else if (stage === 1) {
+    fill(...rgbFert);
+    ellipse(x, y + 4, 16, 10);
+  } else if (stage === 2) {
+    stroke(...rgbGrass);
+    strokeWeight(3);
+    line(x, y, x, y - 26);
+    noStroke();
+    drawLeafShape(x, y - 26, -0.55, 10, color(...rgbLime));
+    drawLeafShape(x, y - 26, PI + 0.55, 10, color(...rgbGrass));
+  }
+}
+
+function drawBookLeaves() {
+  for (const l of bookLeaves) {
+    l.updateSprout();
+    l.display(hoverLeaf === l);
+  }
+}
+
+function drawLeafShape(x, y, ang, size, col) {
+  push();
+  translate(x, y);
+  rotate(ang);
+  fill(col);
+  noStroke();
+  beginShape();
+  vertex(0, 0);
+  bezierVertex(size * 0.35, -size * 0.6, size * 0.95, -size * 0.4, size, 0);
+  bezierVertex(size * 0.95, size * 0.4, size * 0.35, size * 0.6, 0, 0);
+  endShape(CLOSE);
+  stroke(255, 255, 255, 85);
+  strokeWeight(0.8);
+  line(0, 0, size * 0.9, 0);
+  pop();
+}
+
+// ============ 粒子 ============
+function spawnWater(x, y) {
+  for (let i = 0; i < 18; i++) {
+    waterDrops.push({ x: x + random(-30, 30), y: y - random(160, 260), vy: random(3, 6), life: 255 });
+  }
+}
+function updateAndDrawDrops() {
+  for (let i = waterDrops.length - 1; i >= 0; i--) {
+    const d = waterDrops[i];
+    d.y += d.vy;
+    noStroke();
+    fill(rgbWater[0], rgbWater[1], rgbWater[2], d.life);
+    ellipse(d.x, d.y, 5, 9);
+    if (d.y > height - 85) waterDrops.splice(i, 1);
+  }
+}
+function spawnFert(x, y) {
+  for (let i = 0; i < 20; i++) {
+    fertParticles.push({ x: x + random(-25, 25), y: y - 10, vx: random(-1, 1), vy: random(-2.5, -0.8), life: 255 });
+  }
+}
+function updateAndDrawFert() {
+  for (let i = fertParticles.length - 1; i >= 0; i--) {
+    const p = fertParticles[i];
+    p.x += p.vx; p.y += p.vy; p.life -= 3;
+    noStroke();
+    fill(rgbFert[0], rgbFert[1], rgbFert[2], max(p.life, 0));
+    ellipse(p.x, p.y, 5, 5);
+    if (p.life <= 0) fertParticles.splice(i, 1);
+  }
+}
+
+// ============ UI ============
+function drawUI() {
+  fill(...rgbForest);
+  noStroke();
+  textAlign(LEFT, TOP);
+  textSize(13);
+  text('📖 书本树叶：' + bookLeaves.length, 20, 20);
+  text('🌱 阶段：' + stageText(), 20, 42);
+
+  drawButton(btnWater, stage === 1 || stage >= 2);
+  drawButton(btnFert, stage === 2 || stage >= 3);
+
+  textAlign(LEFT, BOTTOM);
+  textSize(12);
+  text('操作：点树干/枝杈附近 → 发芽一片叶并记书；鼠标放叶子 → 看文字，移走消失', 20, height - 16);
+}
+
+function stageText() {
+  if (stage === 0) return '等待撒种';
+  if (stage === 1) return '待浇水';
+  if (stage === 2) return '待施肥';
+  return '生长中 ' + nf(growth * 100, 1, 0) + '%';
+}
+
+function drawButton(b, active) {
+  push();
+  if (active) { fill(...rgbForest); stroke(255); }
+  else { fill(180, 190, 185); noStroke(); }
+  strokeWeight(1.5);
+  rect(b.x, b.y, b.w, b.h, 8);
+  fill(active ? 255 : 120);
+  noStroke();
+  textAlign(CENTER, CENTER);
+  textSize(14);
+  text(b.label, b.x + b.w / 2, b.y + b.h / 2);
+  pop();
+}
+
+// ============ 叶子类 ============
+class Leaf {
+  constructor(x, y, book, review, time, angle, size, colorType) {
+    this.x = x; this.y = y;
+    this.book = book; this.review = review; this.time = time;
+    this.angle = angle ?? 0;
+    this.size = size ?? 14;
+    this.colorType = colorType ?? 0;
+    this.scale = 1;
+  }
+
+  updateSprout() {
+    if (this.scale < 1) this.scale = min(1, this.scale + 0.03);
+  }
+
+  hover(mx, my) {
+    const dx = mx - this.x;
+    const dy = my - this.y;
+    const ca = cos(-this.angle);
+    const sa = sin(-this.angle);
+    const lx = dx * ca - dy * sa;
+    const ly = dx * sa + dy * ca;
+    const s = this.size * this.scale;
+    return lx > -2 && lx < s + 4 && Math.abs(ly) < s * 0.55 + 4;
+  }
+
+  display(isHover) {
+    const s = this.size * this.scale;
+    push();
+    translate(this.x, this.y);
+
+    if (isHover) {
+      noFill();
+      stroke(...rgbYellow);
+      strokeWeight(1.5);
+      rotate(this.angle);
+      ellipse(s * 0.45, 0, s * 1.3, s * 0.9);
+      rotate(-this.angle);
+    }
+
+    rotate(this.angle);
+    const cols = [rgbForest, rgbGrass, rgbLime, rgbYellow];
+    const c = cols[this.colorType];
+    fill(c[0], c[1], c[2]);
+    noStroke();
+    beginShape();
+    vertex(0, 0);
+    bezierVertex(s * 0.35, -s * 0.6, s * 0.95, -s * 0.4, s, 0);
+    bezierVertex(s * 0.95, s * 0.4, s * 0.35, s * 0.6, 0, 0);
+    endShape(CLOSE);
+    stroke(255, 255, 255, 85);
+    strokeWeight(0.8);
+    line(0, 0, s * 0.9, 0);
+    pop();
+  }
+
+  showInfoPanel() {
+    push();
+    const lines = splitReview(this.review, 18);
+    const boxW = 210;
+    const titleH = 24;
+    const timeH = 18;
+    const lineH = 17;
+    const boxH = titleH + timeH + max(lines.length, 1) * lineH + 20;
+
+    let bx = this.x + 18;
+    let by = this.y - boxH / 2;
+    if (bx + boxW > width - 8) bx = this.x - boxW - 18;
+    if (by < 8) by = 8;
+    if (by + boxH > height - 110) by = height - 110 - boxH;
+
+    stroke(rgbForest[0], rgbForest[1], rgbForest[2], 150);
+    strokeWeight(1);
+    line(this.x, this.y, bx + (this.x > bx ? 0 : boxW), by + boxH / 2);
+
+    fill(255, 250);
+    stroke(...rgbForest);
+    strokeWeight(1);
+    rect(bx, by, boxW, boxH, 8);
+
+    fill(...rgbForest);
+    noStroke();
+    textAlign(LEFT, TOP);
+    textSize(13);
+    text('《' + this.book + '》', bx + 10, by + 8);
+
+    textSize(10);
+    fill(...rgbGrass);
+    text('时间：' + timeString(this.time), bx + 10, by + 28);
+
+    fill(...rgbTrunk);
+    textSize(11);
+    let y = by + 46;
+    for (const line of lines) {
+      text(line, bx + 10, y);
+      y += lineH;
+    }
+    pop();
+  }
+}
+
+function splitReview(text, n) {
+  if (!text) return [];
+  const res = [];
+  for (let i = 0; i < text.length; i += n) {
+    res.push(text.slice(i, i + n));
+  }
+  return res;
+}
+
+function timeString(ms) {
+  const d = new Date(ms);
+  const pad = n => String(n).padStart(2, '0');
+  return `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+// ============ 保存 ============
+function saveData() {
+  savedGrowth = max(savedGrowth, growth);
+  const data = {
+    stage,
+    plantedTime,
+    savedGrowth,
+    leaves: bookLeaves.map(l => ({
+      x: l.x, y: l.y, book: l.book, review: l.review,
+      time: l.time, size: l.size, angle: l.angle, colorType: l.colorType
+    }))
+  };
+  localStorage.setItem('reading_tree_v12', JSON.stringify(data));
+}
+
+function loadData() {
+  const raw = localStorage.getItem('reading_tree_v12');
+  if (!raw) return;
+  try {
+    const data = JSON.parse(raw);
+    stage = data.stage || 0;
+    plantedTime = data.plantedTime || 0;
+    savedGrowth = data.savedGrowth || 0;
+
+    // 刷新后如果已经是生长阶段：按保存的 growth 和经过的时间继续推进，不倒退
+    if (stage >= 3) {
+      const elapsed = (millis() - plantedTime) * 0.001;
+      savedGrowth = max(savedGrowth, constrain(elapsed / 30.0, 0, 1));
+      growth = savedGrowth;
+    }
+
+    bookLeaves = (data.leaves || []).map(o => {
+      const l = new Leaf(o.x, o.y, o.book, o.review, o.time, o.angle, o.size, o.colorType);
+      l.scale = 1;
+      return l;
+    });
+    hoverLeaf = null;
+  } catch (e) {
+    console.warn(e);
+  }
+}
+
+// 定期保存生长进度（每 2 秒），避免关闭页面时进度丢失
+setInterval(() => {
+  if (stage >= 3) saveData();
+}, 2000);
+
+// 关闭前再保存一次
+window.addEventListener('beforeunload', () => {
+  if (stage >= 3) saveData();
+});
+</script>
+</body>
+</html>
